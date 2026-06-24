@@ -1,0 +1,109 @@
+# docker-compose.yml
+#
+# Spins up the complete healthcare QA platform locally:
+# - postgres: test database with schema and seed data
+# - mock-api: the 12 simulated microservices
+# - playwright: test runner that depends on both
+#
+# Usage:
+#   docker-compose up -d postgres mock-api       # Start services
+#   docker-compose run --rm playwright            # Run all tests
+#   docker-compose run --rm playwright npx playwright test --grep @smoke
+#   docker-compose down -v                        # Cleanup including volumes
+
+version: '3.8'
+
+services:
+
+  # ── PostgreSQL test database ──────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: healthcare-qa-db
+    environment:
+      POSTGRES_DB: healthcare_qa
+      POSTGRES_USER: qauser
+      POSTGRES_PASSWORD: qapassword
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Auto-execute schema and seed on container start
+      - ./src/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qauser -d healthcare_qa"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Mock microservices (all 12 healthcare services) ───────────────────────
+  mock-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: build
+    container_name: healthcare-mock-api
+    command: node src/mocks/server.js
+    ports:
+      - "4000:4000"
+    environment:
+      MOCK_PORT: 4000
+      NODE_ENV: test
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Playwright test runner ────────────────────────────────────────────────
+  playwright:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: healthcare-qa-runner
+    command: ["npx", "playwright", "test", "--reporter=list,allure-playwright"]
+    environment:
+      ENV: local
+      BASE_URL: http://mock-api:4000    # Uses Docker service name, not localhost
+      API_BASE_URL: http://mock-api:4000
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: healthcare_qa
+      DB_USER: qauser
+      DB_PASSWORD: qapassword
+      API_AUTH_TOKEN: test-bearer-token
+      CI: "true"
+    volumes:
+      # Mount results OUT of the container so they're accessible on the host
+      - ./test-results:/app/test-results
+      - ./allure-results:/app/allure-results
+      - ./playwright-report:/app/playwright-report
+      - ./playwright/.auth:/app/playwright/.auth
+    depends_on:
+      mock-api:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    profiles:
+      - test    # Only starts when explicitly requested
+
+  # ── Allure report server (optional, for local report viewing) ─────────────
+  allure-report:
+    image: frankescobar/allure-docker-service:latest
+    container_name: healthcare-allure
+    ports:
+      - "5050:5050"
+    environment:
+      CHECK_RESULTS_EVERY_SECONDS: 10
+      KEEP_HISTORY: 20
+    volumes:
+      - ./allure-results:/app/allure-results
+      - ./allure-report:/app/default-reports
+    profiles:
+      - reporting
+
+volumes:
+  postgres-data:
+    driver: local

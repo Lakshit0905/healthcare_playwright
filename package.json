@@ -1,0 +1,46 @@
+{
+  "name": "healthcare-qa-platform",
+  "version": "1.0.0",
+  "description": "Healthcare Supply Chain QA Automation Platform — Cardinal Health-style SDET interview project",
+  "scripts": {
+    "test": "playwright test",
+    "test:smoke": "playwright test --grep @smoke",
+    "test:regression": "playwright test --grep @regression",
+    "test:api": "playwright test --grep @api",
+    "test:e2e": "playwright test --grep @e2e",
+    "test:contract": "playwright test --grep @contract",
+    "test:db": "playwright test --grep @db",
+    "test:ui": "playwright test tests/ui/",
+    "test:ci": "playwright test --shard=$SHARD_INDEX/$TOTAL_SHARDS",
+    "allure:generate": "allure generate allure-results --clean -o allure-report",
+    "allure:open": "allure open allure-report",
+    "allure:serve": "allure serve allure-results",
+    "mock:start": "node src/mocks/server.js",
+    "db:seed": "ts-node src/database/seed.ts",
+    "triage": "ts-node src/utils/defectTriage.ts",
+    "lint": "eslint src --ext .ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "axios": "^1.6.0",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "pg": "^8.11.3",
+    "uuid": "^9.0.0",
+    "winston": "^3.11.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.40.0",
+    "@pact-foundation/pact": "^12.1.0",
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.10.0",
+    "@types/pg": "^8.10.9",
+    "@types/uuid": "^9.0.7",
+    "@typescript-eslint/eslint-plugin": "^6.13.0",
+    "@typescript-eslint/parser": "^6.13.0",
+    "allure-playwright": "^2.10.0",
+    "eslint": "^8.54.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.3.2"
+  }
+}

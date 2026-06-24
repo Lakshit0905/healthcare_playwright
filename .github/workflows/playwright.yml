@@ -1,0 +1,313 @@
+# .github/workflows/playwright.yml
+#
+# Healthcare Supply Chain QA — CI/CD Pipeline
+#
+# WHY parallel shards?
+# With 200+ tests, a single runner takes 3.5 hours.
+# Splitting into 4 shards that run simultaneously = ~52 minutes total.
+# This is the mechanism behind "3.5 hours → under 1 hour".
+#
+# Pipeline flows:
+# Pull Request → smoke tests → fast feedback (< 8 min)
+# Main merge   → full regression in parallel shards
+# Scheduled    → nightly full regression + Allure report publish
+
+name: Healthcare QA Automation
+
+on:
+  # Run on all PRs for fast smoke feedback
+  pull_request:
+    branches: [main, develop]
+
+  # Run full regression on merge to main
+  push:
+    branches: [main]
+
+  # Scheduled nightly regression (equivalent of the AWS EC2 cron for CI)
+  schedule:
+    - cron: '0 2 * * *'   # 2 AM UTC every night
+
+  # Allow manual triggers with env selection
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'qa'
+        type: choice
+        options: [local, qa, staging]
+      test_suite:
+        description: 'Test suite to run'
+        required: true
+        default: 'regression'
+        type: choice
+        options: [smoke, regression, api, e2e, all]
+
+env:
+  # Use QA environment in CI; override with workflow_dispatch input
+  ENV: ${{ github.event.inputs.environment || 'qa' }}
+  NODE_VERSION: '20'
+  PLAYWRIGHT_VERSION: '1.40.0'
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 1: Smoke tests — runs on every PR, must pass before regression starts
+  # ─────────────────────────────────────────────────────────────────────────────
+  smoke:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event.inputs.test_suite == 'smoke'
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install chromium --with-deps
+
+      - name: Start mock services
+        run: |
+          node src/mocks/server.js &
+          sleep 3
+          curl -f http://localhost:4000/health || exit 1
+        env:
+          MOCK_PORT: 4000
+
+      - name: Run smoke tests
+        run: npx playwright test --grep @smoke --workers=2
+        env:
+          ENV: ${{ env.ENV }}
+          BASE_URL: ${{ secrets.QA_BASE_URL || 'http://localhost:3000' }}
+          API_BASE_URL: ${{ secrets.QA_API_URL || 'http://localhost:4000' }}
+          AUTH_USERNAME: ${{ secrets.QA_AUTH_USERNAME }}
+          AUTH_PASSWORD: ${{ secrets.QA_AUTH_PASSWORD }}
+
+      - name: Upload smoke test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-results
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 2: Regression tests — parallel shards (4 shards × ~50 tests each)
+  # This is the mechanism that cut runtime from 3.5 h to under 1 h
+  # ─────────────────────────────────────────────────────────────────────────────
+  regression:
+    name: Regression Shard ${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      github.event.inputs.test_suite == 'regression' ||
+      github.event.inputs.test_suite == 'all'
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false   # Don't cancel other shards if one fails
+      matrix:
+        shardIndex: [1, 2, 3, 4]
+        shardTotal: [4]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install chromium --with-deps
+
+      - name: Start mock services
+        run: |
+          node src/mocks/server.js &
+          sleep 3
+        env:
+          MOCK_PORT: 4000
+
+      - name: Run regression tests — shard ${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+        run: |
+          npx playwright test \
+            --grep @regression \
+            --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }} \
+            --workers=2
+        env:
+          ENV: ${{ env.ENV }}
+          BASE_URL: ${{ secrets.QA_BASE_URL || 'http://localhost:3000' }}
+          API_BASE_URL: ${{ secrets.QA_API_URL || 'http://localhost:4000' }}
+          AUTH_USERNAME: ${{ secrets.QA_AUTH_USERNAME }}
+          AUTH_PASSWORD: ${{ secrets.QA_AUTH_PASSWORD }}
+          DB_HOST: ${{ secrets.QA_DB_HOST }}
+          DB_PASSWORD: ${{ secrets.QA_DB_PASSWORD }}
+
+      - name: Upload shard results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-shard-${{ matrix.shardIndex }}-results
+          path: |
+            allure-results/
+            test-results/
+            playwright-report/
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 3: API tests — run in parallel with regression
+  # ─────────────────────────────────────────────────────────────────────────────
+  api-tests:
+    name: API Tests
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'push' ||
+      github.event.inputs.test_suite == 'api' ||
+      github.event.inputs.test_suite == 'all'
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npx playwright install --with-deps
+
+      - name: Start mock services
+        run: node src/mocks/server.js &
+
+      - name: Run API tests
+        run: npx playwright test --grep @api --workers=4
+        env:
+          ENV: ${{ env.ENV }}
+          API_BASE_URL: ${{ secrets.QA_API_URL || 'http://localhost:4000' }}
+
+      - name: Upload API test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: api-test-results
+          path: test-results/
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 4: Merge results + publish Allure report
+  # Runs after all regression shards complete
+  # ─────────────────────────────────────────────────────────────────────────────
+  publish-report:
+    name: Publish Allure Report
+    runs-on: ubuntu-latest
+    needs: [regression, api-tests]
+    if: always()
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download all shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: regression-shard-*-results
+          path: all-results/
+          merge-multiple: true
+
+      - name: Download API results
+        uses: actions/download-artifact@v4
+        with:
+          name: api-test-results
+          path: all-results/api/
+
+      - name: Install Allure CLI
+        run: npm install -g allure-commandline
+
+      - name: Merge and generate Allure report
+        run: |
+          mkdir -p merged-allure-results
+          # Copy results from all shards into one directory
+          find all-results -name "*.json" -path "*/allure-results/*" \
+            -exec cp {} merged-allure-results/ \;
+          allure generate merged-allure-results --clean -o allure-report
+
+      - name: Upload Allure report
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-report-${{ github.run_id }}
+          path: allure-report/
+          retention-days: 30
+
+      # Optional: Deploy to GitHub Pages
+      # - name: Deploy to GitHub Pages
+      #   uses: peaceiris/actions-gh-pages@v3
+      #   if: github.ref == 'refs/heads/main'
+      #   with:
+      #     github_token: ${{ secrets.GITHUB_TOKEN }}
+      #     publish_dir: ./allure-report
+
+      - name: Run defect triage on failures
+        if: failure()
+        run: |
+          # Merge JUnit results to find failures
+          npx ts-node src/utils/defectTriage.ts all-results/test-results/junit.xml
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY }}
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # JOB 5: Contract tests (runs independently)
+  # ─────────────────────────────────────────────────────────────────────────────
+  contract-tests:
+    name: Pact Contract Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event.inputs.test_suite == 'all'
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - run: npm ci
+      - run: npx playwright install --with-deps
+
+      - name: Run contract tests
+        run: npx playwright test --grep @contract
+
+      - name: Upload pact files
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pact-files
+          path: pacts/
+          retention-days: 30
+
+      # Publish to Pact Broker (if configured)
+      # - name: Publish pacts
+      #   run: npx pact-broker publish pacts/ \
+      #     --broker-base-url ${{ secrets.PACT_BROKER_URL }} \
+      #     --consumer-app-version ${{ github.sha }}

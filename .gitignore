@@ -1,0 +1,14 @@
+node_modules/
+dist/
+test-results/
+allure-results/
+allure-report/
+playwright-report/
+playwright/.auth/
+pacts/
+*.env
+.env.*
+!.env.example
+*.log
+triage-summary.json
+.DS_Store
